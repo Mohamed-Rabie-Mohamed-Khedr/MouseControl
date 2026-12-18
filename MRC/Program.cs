@@ -1,7 +1,11 @@
 using Gma.System.MouseKeyHook;
+using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Security;
+using System.Security.Principal;
+using System.Text;
 using Microsoft.Win32;
 
 namespace MRC;
@@ -123,44 +127,187 @@ class Program
         mutex.Dispose();
     }
 
+    const string RunKeyPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+
+    /// <summary>
+    /// Registers a per-user logon task that starts the program with full privileges
+    /// WITHOUT a UAC prompt at sign-in, and removes any Run-key entry.
+    /// A "requireAdministrator" executable inside a Run key asks for UAC on every
+    /// logon, which is why the program used to silently fail to start with Windows.
+    /// </summary>
     static void AddToStartup()
     {
         try
         {
-            const string runKeyPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
             string productName = Application.ProductName ?? string.Empty;
-            string expected = $"\"{Application.ExecutablePath}\"";
+            string exePath = Application.ExecutablePath;
+            string taskName = LogonTaskName(productName);
 
-            using RegistryKey? localMachine = Registry.LocalMachine.OpenSubKey(runKeyPath, true);
-            using RegistryKey? currentUser = Registry.CurrentUser.OpenSubKey(runKeyPath, true);
-
-            bool firstRun = (localMachine == null || localMachine.GetValue(productName) is null)
-                         && (currentUser == null || currentUser.GetValue(productName) is null);
-
-            if (localMachine != null)
+            // Detect a previous registration so the first-run hint only shows once.
+            bool hadRunEntry = false;
+            try
             {
-                // Start with Windows for EVERY user account on this machine.
-                // (We always run elevated thanks to app.manifest, so HKLM is writable.)
-                localMachine.SetValue(productName, expected);
-
-                // Drop the old per-user entry so the program is not launched twice at login.
-                if (currentUser != null)
-                    currentUser.DeleteValue(productName, false);
+                using RegistryKey? lm = Registry.LocalMachine.OpenSubKey(RunKeyPath, false);
+                using RegistryKey? cu = Registry.CurrentUser.OpenSubKey(RunKeyPath, false);
+                hadRunEntry = lm?.GetValue(productName) != null || cu?.GetValue(productName) != null;
             }
-            else if (currentUser != null)
+            catch
             {
-                // Not elevated: fall back to the current user only.
-                currentUser.SetValue(productName, expected);
+                // Read-only probe: ignore, the check below covers it.
             }
 
-            if (firstRun)
+            bool hadTask = LogonTaskExists(taskName);
+            if (!hadRunEntry && !hadTask)
                 MessageBox.Show("F3 To Settings", productName, MessageBoxButtons.OK, MessageBoxIcon.Information);
+
+            // Drop Run-key entries: they would start the program twice and, because
+            // we require administrator rights, show a UAC prompt at every sign-in.
+            try
+            {
+                using RegistryKey? lm = Registry.LocalMachine.OpenSubKey(RunKeyPath, true);
+                lm?.DeleteValue(productName, false);
+            }
+            catch
+            {
+                // Not elevated (unexpected): the fallback below still registers startup.
+            }
+            try
+            {
+                using RegistryKey? cu = Registry.CurrentUser.OpenSubKey(RunKeyPath, true);
+                cu?.DeleteValue(productName, false);
+            }
+            catch
+            {
+                // Ignore: registration must never crash the program.
+            }
+
+            if (!RegisterLogonTask(taskName, exePath, productName))
+            {
+                // Could not create the task (e.g. not elevated): fall back to the
+                // per-user Run key so startup still works (with a UAC prompt).
+                using RegistryKey? cu = Registry.CurrentUser.OpenSubKey(RunKeyPath, true);
+                cu?.SetValue(productName, $"\"{exePath}\"");
+            }
         }
         catch
         {
             // Startup registration is optional; never let it crash the program.
         }
     }
+
+    static string LogonTaskName(string productName) => $"{productName} ({Environment.UserName})";
+
+    /// <summary>Creates/updates the sign-in task via schtasks from a UTF-16 task XML file.</summary>
+    static bool RegisterLogonTask(string taskName, string exePath, string productName)
+    {
+        try
+        {
+            string user = WindowsIdentity.GetCurrent().Name;
+            string workDir = Path.GetDirectoryName(exePath) ?? string.Empty;
+
+            string xml =
+                "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
+                "<Task version=\"1.4\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
+                "  <RegistrationInfo>\r\n" +
+                $"    <Description>Starts {EscapeXml(productName)} automatically at sign-in without a UAC prompt.</Description>\r\n" +
+                "  </RegistrationInfo>\r\n" +
+                "  <Triggers>\r\n" +
+                "    <LogonTrigger>\r\n" +
+                "      <Enabled>true</Enabled>\r\n" +
+                $"      <UserId>{EscapeXml(user)}</UserId>\r\n" +
+                "    </LogonTrigger>\r\n" +
+                "  </Triggers>\r\n" +
+                "  <Principals>\r\n" +
+                "    <Principal id=\"Author\">\r\n" +
+                $"      <UserId>{EscapeXml(user)}</UserId>\r\n" +
+                "      <LogonType>InteractiveToken</LogonType>\r\n" +
+                "      <RunLevel>HighestAvailable</RunLevel>\r\n" +
+                "    </Principal>\r\n" +
+                "  </Principals>\r\n" +
+                "  <Settings>\r\n" +
+                "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n" +
+                "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n" +
+                "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n" +
+                "    <AllowHardTerminate>true</AllowHardTerminate>\r\n" +
+                "    <StartWhenAvailable>true</StartWhenAvailable>\r\n" +
+                "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n" +
+                "    <IdleSettings>\r\n" +
+                "      <StopOnIdleEnd>false</StopOnIdleEnd>\r\n" +
+                "      <RestartOnIdle>false</RestartOnIdle>\r\n" +
+                "    </IdleSettings>\r\n" +
+                "    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n" +
+                "    <Enabled>true</Enabled>\r\n" +
+                "    <Hidden>false</Hidden>\r\n" +
+                "    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n" +
+                "    <WakeToRun>false</WakeToRun>\r\n" +
+                "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n" +
+                "    <Priority>7</Priority>\r\n" +
+                "  </Settings>\r\n" +
+                "  <Actions Context=\"Author\">\r\n" +
+                "    <Exec>\r\n" +
+                $"      <Command>{EscapeXml(exePath)}</Command>\r\n" +
+                $"      <WorkingDirectory>{EscapeXml(workDir)}</WorkingDirectory>\r\n" +
+                "    </Exec>\r\n" +
+                "  </Actions>\r\n" +
+                "</Task>";
+
+            string xmlPath = Path.Combine(Path.GetTempPath(), $"MouseManager-{Environment.UserName}.xml");
+            File.WriteAllText(xmlPath, xml, Encoding.Unicode);
+
+            using Process? process = Process.Start(new ProcessStartInfo
+            {
+                FileName = "schtasks.exe",
+                Arguments = $" /Create /TN \"{taskName}\" /XML \"{xmlPath}\" /F",
+                CreateNoWindow = true,
+                UseShellExecute = false
+            });
+
+            if (process == null) return false;
+
+            bool finished = process.WaitForExit(15000);
+            if (!finished)
+            {
+                try { process.Kill(); } catch { /* already gone */ }
+                return false;
+            }
+
+            try { File.Delete(xmlPath); } catch { /* temp file cleanup is optional */ }
+            return process.ExitCode == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Checks whether this user's logon task already exists.</summary>
+    static bool LogonTaskExists(string taskName)
+    {
+        try
+        {
+            using Process? process = Process.Start(new ProcessStartInfo
+            {
+                FileName = "schtasks.exe",
+                Arguments = $" /Query /TN \"{taskName}\"",
+                CreateNoWindow = true,
+                UseShellExecute = false
+            });
+
+            if (process == null) return false;
+            if (!process.WaitForExit(10000))
+            {
+                try { process.Kill(); } catch { /* already gone */ }
+                return false;
+            }
+            return process.ExitCode == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    static string EscapeXml(string value) => SecurityElement.Escape(value) ?? string.Empty;
 
     static void LoadSettings()
     {
